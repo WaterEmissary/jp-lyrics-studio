@@ -29,12 +29,20 @@ async function request(method, url, body, { timeout = 30000 } = {}) {
 
 const enc = encodeURIComponent;
 
-/** 带上传进度的 multipart 请求（大音频文件时显示进度） */
-function upload(method, url, formData, onProgress) {
+/**
+ * 带上传进度的 multipart 请求（大音频文件时显示进度）。
+ * onProgress(比例 0~1, 已上传字节, 总字节)；signal 可中止（reject 一个 name='AbortError' 的错误）。
+ */
+function upload(method, url, formData, onProgress, { signal } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url);
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    if (signal) {
+      if (signal.aborted) { reject(Object.assign(new Error('已取消'), { name: 'AbortError' })); return; }
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+    xhr.onabort = () => reject(Object.assign(new Error('已取消'), { name: 'AbortError' }));
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total, e.loaded, e.total); };
     xhr.onload = () => {
       let data = null;
       try { data = JSON.parse(xhr.responseText); } catch {}
@@ -72,7 +80,14 @@ export const api = {
   vocab: (song = 'all') => request('GET', `/api/vocab?song=${enc(song)}`, undefined, { timeout: 60000 }),
   saveVocabNotes: (items) => request('PUT', '/api/vocab/notes', { items }),
   song: (id) => request('GET', `/api/songs/${enc(id)}`),
-  createSong: (formData, onProgress) => upload('POST', '/api/songs', formData, onProgress),
+  createSong: (formData, onProgress, opts) => upload('POST', '/api/songs', formData, onProgress, opts),
+  /** 导入确认期间先在后台上传音频 → {token, size}；确认导入时把 token 作为 audioToken 交给 createSong */
+  stageAudio: (blob, filename, onProgress, opts) => {
+    const fd = new FormData();
+    fd.append('audio', blob, filename || 'audio');
+    return upload('POST', '/api/uploads', fd, onProgress, opts);
+  },
+  discardUpload: (token) => request('DELETE', `/api/uploads/${enc(token)}`),
   importSong: (payload) => request('POST', '/api/songs/import', payload),
   patchSong: (id, patch) => request('PATCH', `/api/songs/${enc(id)}`, patch),
   deleteSong: (id) => request('DELETE', `/api/songs/${enc(id)}`),

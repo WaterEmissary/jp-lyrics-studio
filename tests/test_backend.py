@@ -337,3 +337,25 @@ def test_create_song_with_enriched_lines_and_rebind_ruby():
     again = c.get(f"/api/songs/{song['id']}").json()["lines"]
     assert again[1]["id"] == lid and again[1]["ruby"].startswith("<ruby>君") and not again[1].get("words")
     assert again[0]["ruby"].startswith("<ruby>風")   # 新歌词没带注音的行保留旧注音
+
+
+def test_staged_upload_adopted_by_create_song():
+    from server import storage
+    c = TestClient(app)
+    body = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\xff\xfb" + b"\0" * 4000
+    staged = c.post("/api/uploads", files={"audio": ("歌.mp3", body, "audio/mpeg")}).json()
+    token = staged["token"]
+    assert staged["size"] == len(body) and (storage.UPLOAD_DIR / f"{token}.bin").exists()
+    song = c.post("/api/songs", data={"title": "pre", "lrc": LRC, "audioToken": token}).json()
+    assert song["audio"]["size"] == len(body) and song["audio"]["name"] == "歌.mp3"
+    assert not (storage.UPLOAD_DIR / f"{token}.bin").exists()          # 文件被移走，不是复制
+    assert c.get(f"/api/songs/{song['id']}/audio").content == body
+    # 同一个 token 不能再用；无效 token 不会留下空歌曲
+    before = len(c.get("/api/songs").json())
+    r = c.post("/api/songs", data={"title": "again", "audioToken": token})
+    assert r.status_code == 400 and len(c.get("/api/songs").json()) == before
+    # 放弃导入：丢弃预先上传的文件
+    t2 = c.post("/api/uploads", files={"audio": ("b.mp3", body, "audio/mpeg")}).json()["token"]
+    c.delete(f"/api/uploads/{t2}")
+    assert not (storage.UPLOAD_DIR / f"{t2}.bin").exists()
+    assert c.post("/api/uploads", files={"audio": ("x.txt", b"hi", "text/plain")}).status_code == 400

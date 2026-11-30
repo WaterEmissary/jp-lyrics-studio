@@ -465,11 +465,23 @@
   <div class="dlg-head"><h3 id="cf-h">确认导入</h3><button id="cf-close" class="icon-btn" type="button" aria-label="关闭">×</button></div>
   <div class="dlg-body">
     <ol id="cf-steps" class="cf-steps"><li class="done">歌词</li><li class="cur">注音 / 中文</li><li>确认导入</li></ol>
+    <div id="cf-summary" class="muted small"></div>
+    <!-- 本地导入：打开对话框时音频就在后台上传 -->
+    <div id="cf-bg" class="cf-bg" hidden>
+      <span id="cf-bg-text" class="small"></span>
+      <div class="progress"><div id="cf-bg-bar"></div></div>
+    </div>
+    <!-- 确认后的导入进度：每一步的状态、已传 / 总大小、速度、预计剩余、用时 -->
+    <section id="cf-task" class="cf-task" hidden>
+      <div class="cf-task-head"><b id="cf-task-title">正在导入…</b><span id="cf-task-time" class="muted small"></span></div>
+      <div id="cf-progress" class="progress"><div id="cf-progress-bar"></div></div>
+      <ol id="cf-task-steps" class="cf-task-steps"></ol>
+    </section>
+    <div id="cf-edit" class="cf-edit">
     <div class="form-grid">
       <label class="field"><span>歌名</span><input id="cf-title" class="input" /></label>
       <label class="field"><span>歌手 <span class="muted small">Marumaru 按歌手查找</span></span><input id="cf-artist" class="input" /></label>
     </div>
-    <div id="cf-summary" class="muted small"></div>
     <div id="cf-note" class="cf-note small" hidden></div>
     <section id="cf-mm" class="cf-mm">
       <div class="cf-mm-head">
@@ -486,11 +498,12 @@
     <div id="cf-ko-note" class="cf-note small" hidden>韩语歌：Marumaru 是日语注音网站，跳过这一步；罗马字与发音注音由本地自动生成。</div>
     <div class="cf-preview-head"><b>预览</b><span id="cf-preview-meta" class="muted small"></span></div>
     <div id="cf-preview" class="cf-preview"></div>
-    <div id="cf-progress" class="progress" hidden><div id="cf-progress-bar"></div></div>
+    </div>
   </div>
   <div class="dlg-foot">
     <button id="cf-back" class="btn ghost" type="button">返回</button>
     <span class="grow"></span>
+    <button id="cf-cancel" class="btn" type="button" hidden>取消导入</button>
     <button id="cf-ok" class="btn primary" type="button">确认导入</button>
   </div>
 </dialog>

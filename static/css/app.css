@@ -862,6 +862,30 @@ body:not(.has-lyrics) .lyrics { right: 0; }
 .cf-zh { font-size: 13px; color: var(--text-2); }
 .cf-tag { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; line-height: 16px; vertical-align: 1px; background: var(--accent-soft); color: var(--accent); font-family: var(--font); }
 .dlg-foot .grow { flex: 1; }
+.cf-edit { display: grid; gap: 12px; }
+.cf-bg { display: grid; gap: 5px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text-2); }
+.cf-bg .progress { height: 4px; }
+.cf-bg.st-done { color: var(--ok); }
+.cf-bg.st-done .progress { display: none; }
+.cf-bg.st-error { color: var(--warn); }
+.cf-task { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; }
+.cf-task-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.cf-task.failed .cf-task-head b { color: var(--danger); }
+.cf-task-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.cf-step { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; padding: 6px 4px; border-radius: 8px; }
+.cf-step.st-running { background: var(--accent-soft); }
+.cf-step.st-pending, .cf-step.st-skip { color: var(--muted); }
+.cf-step.st-skip .cf-step-label { text-decoration: line-through; }
+.cf-step.st-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.cf-step-icon { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; border: 1.5px solid var(--border-strong); }
+.cf-step.st-done .cf-step-icon { border-color: var(--ok); background: var(--ok); color: #fff; }
+.cf-step.st-error .cf-step-icon { border-color: var(--danger); background: var(--danger); color: #fff; }
+.cf-step.st-running .cf-step-icon { border-color: var(--border-strong); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+.cf-step-label { font-weight: 550; }
+.cf-step-detail { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; }
+.cf-step.st-error .cf-step-detail { color: var(--danger); }
+.cf-step-bar { grid-column: 2 / -1; height: 4px; border-radius: 99px; background: color-mix(in srgb, var(--accent) 15%, transparent); overflow: hidden; }
+.cf-step-bar i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
 @media (max-width: 720px) {
   .mm-form { flex-wrap: wrap; }
   .cf-cand { grid-template-columns: 18px minmax(0, 1fr) auto; }

@@ -823,7 +823,10 @@ function songFormData(sg, overrides = {}) {
   return fd;
 }
 
-/** 真正入库一首本地歌曲：上传音频（NCM 先还原）+ 歌词，缓存到本设备，上传 NCM 自带封面 */
+/**
+ * 真正入库一首本地歌曲（批量导入、无歌词导入用）：上传音频（NCM 先还原）+ 歌词，缓存到本设备，上传 NCM 自带封面。
+ * onProgress(比例, 已上传字节, 总字节)
+ */
 async function createLocalSong(sg, overrides, onProgress) {
   const fd = songFormData(sg, overrides);
   let prepared = null;
@@ -832,11 +835,147 @@ async function createLocalSong(sg, overrides, onProgress) {
     fd.append('audio', prepared.blob, prepared.filename);
   }
   const song = await api.createSong(fd, onProgress);
-  if (sg.audio && song.audio) await putCached(song, fd.get('audio'));
+  if (prepared && song.audio) await putCached(song, prepared.blob);
   if (prepared?.cover && !song.cover) {
     try { await api.uploadCover(song.id, prepared.cover, 'ncm'); } catch (e) { console.warn('[cover]', e); }
   }
   return song;
+}
+
+// ---------------------------------------------------------------- 预先上传音频（导入确认期间在后台进行）
+// 用户在确认对话框里挑选注音的同时，音频已经在传；确认时只需把 token 交给服务端认领，网络慢时省下最长的一段等待。
+// 「返回」导入框再提交会复用同一个上传（按文件对象）；取消导入时中止并丢弃。
+const preUploads = new Map();   // File → job
+
+function startPreUpload(sg) {
+  const key = sg.audio.file;
+  const old = preUploads.get(key);
+  if (old && !['error', 'aborted'].includes(old.status)) return old;
+  const job = {
+    status: 'preparing', loaded: 0, total: 0, startedAt: performance.now(), endedAt: 0, error: null, token: null,
+    listeners: new Set(), ctrl: new AbortController(),
+  };
+  const emit = () => job.listeners.forEach(fn => { try { fn(job); } catch {} });
+  job.promise = (async () => {
+    const prepared = sg.audio.prepared || await prepareAudio(sg.audio.file);
+    sg.audio.prepared = prepared;
+    job.status = 'running';
+    job.total = prepared.blob.size;
+    job.startedAt = performance.now();
+    emit();
+    const res = await api.stageAudio(prepared.blob, prepared.filename, (f, loaded, total) => {
+      job.loaded = loaded;
+      job.total = total;
+      emit();
+    }, { signal: job.ctrl.signal });
+    job.token = res.token;
+    job.loaded = job.total;
+    job.status = 'done';
+    job.endedAt = performance.now();
+    emit();
+    return res.token;
+  })().catch((e) => {
+    job.status = e?.name === 'AbortError' ? 'aborted' : 'error';
+    job.error = e;
+    if (preUploads.get(key) === job) preUploads.delete(key);
+    emit();
+    throw e;
+  });
+  job.promise.catch(() => {});
+  preUploads.set(key, job);
+  return job;
+}
+
+function dropPreUpload(sg) {
+  const key = sg?.audio?.file;
+  const job = key && preUploads.get(key);
+  if (!job) return;
+  preUploads.delete(key);
+  if (job.status === 'running' || job.status === 'preparing') job.ctrl.abort();
+  if (job.token) api.discardUpload(job.token).catch(() => {});
+}
+
+/**
+ * 导入确认里的「确认导入」：按步骤入库并在对话框里显示进度。
+ *   ① 上传音频：等后台预先上传完成（显示 已传 / 总大小 · 速度 · 预计剩余）；没有预先上传或失败时在这里直接上传
+ *   ② 保存到曲库：歌词 + 注音 / 中文，服务端认领音频并提取封面
+ *   ③ 缓存到本设备  ④ 保存 NCM 封面  ⑤ 打开歌曲
+ * 失败后重试会从断点继续（已入库的歌不会重复创建）。
+ */
+function localCommit(sg, job, timeline) {
+  let created = null;
+  return async (info, task) => {
+    const prepared = () => sg.audio?.prepared;
+    task.plan([
+      ...(sg.audio ? [{ id: 'upload', label: '上传音频', weight: 8 }] : []),
+      { id: 'save', label: sg.audio ? '保存到曲库（歌词、注音、提取封面）' : '保存到曲库（歌词、注音）', weight: 1 },
+      ...(sg.audio ? [{ id: 'cache', label: '缓存音频到本设备', weight: 1 }] : []),
+      ...(sg.audio ? [{ id: 'cover', label: '保存 NCM 自带封面', weight: 0.3 }] : []),
+      { id: 'open', label: '打开歌曲', weight: 1 },
+    ]);
+    if (!created) {
+      const fields = { title: info.title, artist: info.artist, lines: info.lines, timeline };
+      let token = null;
+      if (sg.audio && job && job.status !== 'error') {
+        task.start('upload', job.status === 'done' ? '后台已上传完成' : '等待后台上传完成…');
+        const off = task.follow('upload', job);
+        const onAbort = () => job.ctrl.abort();
+        task.signal.addEventListener('abort', onAbort, { once: true });
+        try { token = await job.promise; } catch (e) {
+          if (task.signal.aborted) throw Object.assign(new Error('已取消'), { name: 'AbortError' });
+          token = null;   // 后台上传失败：下面直接上传
+        } finally { off(); task.signal.removeEventListener('abort', onAbort); }
+      }
+      const fd = songFormData(sg, fields);
+      if (token) {
+        fd.append('audioToken', token);
+        task.start('save');
+      } else if (sg.audio) {
+        task.start('upload', job ? '后台上传失败，重新上传…' : '');
+        const p = prepared() || await prepareAudio(sg.audio.file);
+        sg.audio.prepared = p;
+        fd.append('audio', p.blob, p.filename);
+      } else {
+        task.start('save');
+      }
+      const uploadStart = performance.now();
+      let saving = !!token || !sg.audio;
+      try {
+        created = await api.createSong(fd, (f, loaded, total) => {
+          if (saving) return;
+          task.bytes('upload', loaded, total, uploadStart);
+          if (loaded >= total) { saving = true; task.start('save', '等待服务器保存…'); }
+        }, { signal: task.signal });
+      } catch (e) {
+        if (token && e?.name !== 'AbortError') {
+          // 预先上传的文件不能用了（如过期被清理）：重试时改为直接上传
+          job.status = 'error';
+          job.token = null;
+          preUploads.delete(sg.audio.file);
+        }
+        throw e;
+      }
+      task.lock();
+      if (token) preUploads.delete(sg.audio.file);   // 已被服务端认领
+    }
+    task.lock();
+    if (sg.audio) {
+      task.start('cache');
+      if (created.audio && prepared()) await putCached(created, prepared().blob); else task.skip('cache');
+      task.start('cover');
+      if (prepared()?.cover && !created.cover) {
+        try { await api.uploadCover(created.id, prepared().cover, 'ncm'); } catch (e) { console.warn('[cover]', e); }
+      } else task.skip('cover', created.cover ? '音频里已有封面' : '没有');
+    }
+    task.start('open');
+    await refreshLibrary();
+    await openSong(created.id);
+    bus.emit('app:mode', 'lyrics');
+    renderLibrary();
+    task.finishAll();
+    toast(`已导入「${created.title}」` + (info.marumaru ? `，Marumaru 补充了 ${info.marumaru.cov.hits} 行注音` : ''));
+    return created;
+  };
 }
 
 async function afterImport(created, { searchIfEmpty = false } = {}) {
@@ -856,6 +995,7 @@ const lyricLabel = (sg) => [sg.audio?.file.name, sg.lyric?.file.name].filter(Boo
 /**
  * 导入（标准流程）：
  *   单首、有歌词 → 关闭导入框，进入「导入确认」（Marumaru 注音 / 中文 → 预览 → 确认），「返回」回到导入框；
+ *                 音频在确认对话框打开时就开始后台上传，确认后按步骤显示进度；
  *   单首、没有歌词 → 直接入库，再自动打开联网搜索（选中结果后同样进入导入确认，绑定到这首歌）；
  *   多首 → 逐首自动处理：Marumaru 只在歌名匹配且覆盖率 ≥ 60% 时自动补充，不逐首弹确认。
  */
@@ -867,40 +1007,44 @@ async function submitImport() {
   const title = $('#imp-title').value.trim();
   const artist = $('#imp-artist').value.trim();
   if (!sg.audio && !lrc.trim()) { toast('请选择音频 / 歌词文件，或粘贴歌词', { error: true }); return; }
-  $('#imp-submit').disabled = true;
+  const btn = $('#imp-submit');
+  btn.disabled = true;
+  btn.textContent = '正在解析歌词…';
   try {
     const parsed = lrc.trim() ? await api.parseLrc(lrc) : { lines: [], timeline: 'none', meta: {} };
     if (!parsed.lines.length) {
       // 没有歌词：直接入库
       $('#imp-progress').hidden = false;
-      setStatus('正在上传…');
-      const song = await createLocalSong(sg, { title, artist, lrc }, (p) => { $('#imp-progress-bar').style.width = `${Math.round(p * 100)}%`; });
+      btn.textContent = '正在上传…';
+      const song = await createLocalSong(sg, { title, artist, lrc }, (p, loaded, total) => {
+        $('#imp-progress-bar').style.width = `${Math.round(p * 100)}%`;
+        setStatus(`正在上传音频 ${fmtSize(loaded)} / ${fmtSize(total)}`);
+      });
       $('#dlg-import').close();
       toast(`已导入「${song.title}」`);
       await afterImport([song], { searchIfEmpty: $('#imp-autosearch').checked });
       return;
     }
     $('#dlg-import').close();
-    const song = await confirmImport({
+    const job = sg.audio ? startPreUpload(sg) : null;
+    await confirmImport({
       mode: 'new',
       title: title || parsed.meta?.ti || sg.title || '',
       artist: artist || parsed.meta?.ar || sg.artist || '',
       lines: parsed.lines,
       timeline: parsed.timeline,
       sourceLabel: `本地：${lyricLabel(sg)}`,
+      background: job,
       onBack: () => $('#dlg-import').showModal(),
-      commit: async (info, progress) => {
-        setStatus('正在上传…');
-        const created = await createLocalSong(sg, { title: info.title, artist: info.artist, lines: info.lines, timeline: parsed.timeline }, progress);
-        toast(`已导入「${created.title}」` + (info.marumaru ? `，Marumaru 补充了 ${info.marumaru.cov.hits} 行注音` : ''));
-        return created;
-      },
+      // 返回导入框时保留后台上传（再次提交直接复用）；取消导入时中止并丢弃
+      release: (reason) => { if (reason === 'cancel') dropPreUpload(sg); },
+      commit: localCommit(sg, job, parsed.timeline),
     });
-    if (song) await afterImport([song]);
   } catch (e) {
     toast('导入失败：' + e.message, { error: true });
   } finally {
-    $('#imp-submit').disabled = false;
+    btn.disabled = false;
+    btn.textContent = imp.songs.length > 1 ? `导入 ${imp.songs.length} 首` : '导入';
     setStatus('');
   }
 }
@@ -914,7 +1058,10 @@ async function submitBatch() {
   try {
     for (let i = 0; i < jobs.length; i++) {
       const sg = jobs[i];
-      const step = (p) => { $('#imp-progress-bar').style.width = `${Math.round(((i + p) / jobs.length) * 100)}%`; };
+      const step = (p, loaded, total) => {
+        $('#imp-progress-bar').style.width = `${Math.round(((i + p) / jobs.length) * 100)}%`;
+        if (total) setStatus(`导入 ${i + 1}/${jobs.length}「${sg.title || ''}」：上传音频 ${fmtSize(loaded)} / ${fmtSize(total)}`);
+      };
       const text = sg.lyric?.text || '';
       let overrides = { lrc: text };
       if (text.trim()) {

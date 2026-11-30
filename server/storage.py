@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -35,6 +36,7 @@ DATA_DIR = Path(os.environ.get("JLS_DATA_DIR", ROOT / "data")).resolve()
 DB_PATH = DATA_DIR / "studio.db"
 AUDIO_DIR = DATA_DIR / "audio"
 COVER_DIR = DATA_DIR / "covers"
+UPLOAD_DIR = DATA_DIR / "uploads"   # 导入确认期间预先上传的音频：确认后移入 audio/，放弃的 1 天后自动清理
 SCHEMA_VERSION = 3  # v2：songs.sort_order、vocab_notes；v3：songs.cover / cover_checked（封面）、categories（分类）
 
 _lock = threading.RLock()
@@ -267,6 +269,7 @@ def init() -> None:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     _migrate_legacy_json()
     backfill_covers()
+    cleanup_uploads()
 
 
 def close() -> None:
@@ -515,26 +518,32 @@ def audio_path(song: dict) -> Path | None:
     return p if p.exists() else None
 
 
-def store_audio(song: dict, src_file, filename: str, content_type: str) -> dict:
-    """把上传流写入 data/audio/<song_id>.<ext>，替换旧音频。src_file 为可 read() 的文件对象。"""
+def _audio_ext(filename: str, content_type: str) -> str:
     ext = (filename.rsplit(".", 1)[-1].lower() if "." in filename else "")
     if ext not in EXT_MIME:
         ext = AUDIO_EXT.get((content_type or "").split(";")[0].strip().lower(), "")
     if not ext:
         raise ValueError("无法识别的音频格式，请上传 mp3 / m4a / flac / ogg / wav（NCM 会在浏览器里先还原）")
-    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    target = AUDIO_DIR / f"{song['id']}.{ext}"
-    tmp = AUDIO_DIR / f".upload-{secrets.token_hex(4)}"
+    return ext
+
+
+def _write_stream(src_file, target: Path) -> int:
     size = 0
-    with open(tmp, "wb") as out:
+    with open(target, "wb") as out:
         while True:
             chunk = src_file.read(1024 * 1024)
             if not chunk:
                 break
             size += len(chunk)
             out.write(chunk)
+    return size
+
+
+def _attach_audio(song: dict, src: Path, ext: str, size: int, filename: str) -> dict:
+    """把已写好的文件 src 移为歌曲音频 data/audio/<song_id>.<ext>（替换旧音频），并提取内嵌封面"""
+    target = AUDIO_DIR / f"{song['id']}.{ext}"
     old = song.get("audio")
-    os.replace(tmp, target)
+    os.replace(src, target)
     if old and old.get("file") and old["file"] != target.name:
         (AUDIO_DIR / old["file"]).unlink(missing_ok=True)
     song["audio"] = {"file": target.name, "mime": EXT_MIME[ext], "size": size, "name": filename,
@@ -544,6 +553,65 @@ def store_audio(song: dict, src_file, filename: str, content_type: str) -> dict:
     if (song.get("cover") or {}).get("source") != "user":
         _try_extract_cover(song)
     return song
+
+
+def store_audio(song: dict, src_file, filename: str, content_type: str) -> dict:
+    """把上传流写入 data/audio/<song_id>.<ext>，替换旧音频。src_file 为可 read() 的文件对象。"""
+    ext = _audio_ext(filename, content_type)
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = AUDIO_DIR / f".upload-{secrets.token_hex(4)}"
+    size = _write_stream(src_file, tmp)
+    return _attach_audio(song, tmp, ext, size, filename)
+
+
+# ---------------------------------------------------------------- 预先上传（导入确认期间在后台上传音频）
+_TOKEN_RE = re.compile(r"^[0-9a-f]{24}$")
+
+
+def stage_upload(src_file, filename: str, content_type: str) -> dict:
+    """先把音频存到 data/uploads/<token>.bin（还没有歌曲），确认导入时用 token 认领，省去确认后再上传的等待"""
+    ext = _audio_ext(filename, content_type)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    cleanup_uploads()
+    token = secrets.token_hex(12)
+    size = _write_stream(src_file, UPLOAD_DIR / f"{token}.bin")
+    meta = {"filename": filename, "ext": ext, "size": size, "at": _now()}
+    (UPLOAD_DIR / f"{token}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return {"token": token, "size": size, "name": filename}
+
+
+def adopt_upload(song: dict, token: str) -> dict:
+    """用预先上传的音频作为歌曲音频（文件直接移动，不再复制）"""
+    if not _TOKEN_RE.match(token or ""):
+        raise ValueError("无效的上传凭据")
+    meta_path = UPLOAD_DIR / f"{token}.json"
+    data_path = UPLOAD_DIR / f"{token}.bin"
+    if not meta_path.exists() or not data_path.exists():
+        raise ValueError("预先上传的音频已失效，请重新导入")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    song = _attach_audio(song, data_path, meta["ext"], int(meta.get("size") or data_path.stat().st_size), meta.get("filename") or "")
+    meta_path.unlink(missing_ok=True)
+    return song
+
+
+def discard_upload(token: str) -> None:
+    if _TOKEN_RE.match(token or ""):
+        (UPLOAD_DIR / f"{token}.bin").unlink(missing_ok=True)
+        (UPLOAD_DIR / f"{token}.json").unlink(missing_ok=True)
+
+
+def cleanup_uploads(max_age: float = 86400) -> None:
+    """清理放弃导入后遗留的预先上传文件"""
+    if not UPLOAD_DIR.exists():
+        return
+    now = time.time()
+    for p in UPLOAD_DIR.iterdir():
+        try:
+            if p.is_file() and now - p.stat().st_mtime > max_age:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def remove_audio(song: dict) -> dict:
@@ -879,7 +947,7 @@ def _migrate_legacy_json() -> None:
 __all__ = [
     "init", "close", "get_settings", "put_settings", "get_dictionary", "put_dictionary_entries",
     "list_songs", "get_song", "save_song", "touch_opened", "create_song", "delete_song", "find_by_source",
-    "audio_path", "store_audio", "remove_audio", "add_history", "get_history", "get_history_entry",
+    "audio_path", "store_audio", "remove_audio", "stage_upload", "adopt_upload", "discard_upload", "cleanup_uploads", "add_history", "get_history", "get_history_entry",
     "get_history_group", "snapshot_lines", "load_snapshot", "DATA_DIR", "DB_PATH",
     "set_song_order", "audio_version", "cover_version", "cover_path", "set_cover", "remove_cover",
     "backfill_covers", "list_categories", "create_category", "rename_category", "delete_category",

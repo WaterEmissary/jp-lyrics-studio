@@ -135,16 +135,26 @@ async function confirmAndCommit(meta) {
     title: meta.title, artist: meta.artist || bindTo?.artist || '', lines, timeline,
     sourceLabel: bindTo ? `${label} → 绑定到「${bindTo.title}」` : label,
     note: bindTo?.lines?.length ? `将替换「${bindTo.title}」现有的 ${bindTo.lines.length} 行歌词：原文相同的行保留你的分词 / 读音修改，可在修改历史中撤销。` : '',
-    commit: async (info) => {
+    commit: async (info, task) => {
+      task.plan([
+        { id: 'save', label: bindTo ? `替换「${bindTo.title}」的歌词` : '保存到曲库（歌词、注音、中文）' },
+        { id: 'open', label: '打开歌曲' },
+      ]);
       if (bindTo) {
+        task.start('save');
         const song = await api.replaceLyrics(bindTo.id, {
           lines: info.lines, timeline, keepEdits: true, note: `绑定${label}歌词：${info.title}`, source, sourceId,
         });
         if (info.artist && info.artist !== bindTo.artist) await api.patchSong(bindTo.id, { artist: info.artist });
+        task.lock();
+        task.start('open');
         await openSong(bindTo.id, { keepPosition: true });
         return song;
       }
+      task.start('save');
       const res = await api.importSong({ source, sourceId, title: info.title, artist: info.artist, album, duration, lines: info.lines, timeline });
+      task.lock();
+      task.start('open');
       await openSong(res.song.id);
       if (res.existed) toast('曲库中已有这首歌，已打开（保留了你之前的修改；如需重新导入请先删除旧的）');
       else if (info.marumaru) toast(`已导入，Marumaru 补充了 ${info.marumaru.cov.hits} 行注音`);

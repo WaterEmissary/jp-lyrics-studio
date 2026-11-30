@@ -134,12 +134,14 @@ async def create_song(
     lrc: str = Form(""),
     lines: str = Form(""),
     timeline: str = Form(""),
+    audioToken: str = Form(""),
     audio: UploadFile | None = File(None),
     lrcFile: UploadFile | None = File(None),
 ):
     """新建本地歌曲：可同时带音频与 LRC（文件或文本），两者都可缺省后续补充。
 
     lines（JSON 数组，可选）：导入确认流程里已解析并补充过 Marumaru 注音 / 中文的行，优先于 lrc。
+    audioToken（可选）：导入确认期间已经通过 POST /api/uploads 预先上传的音频，代替 audio 文件。
     """
     text = lrc
     if lrcFile is not None and lrcFile.filename:
@@ -175,7 +177,28 @@ async def create_song(
         except ValueError as e:
             storage.delete_song(song["id"])
             raise HTTPException(400, str(e)) from e
+    elif audioToken:
+        try:
+            song = await asyncio.to_thread(storage.adopt_upload, song, audioToken)
+        except ValueError as e:
+            storage.delete_song(song["id"])
+            raise HTTPException(400, str(e)) from e
     return song
+
+
+@app.post("/api/uploads")
+async def stage_upload(audio: UploadFile = File(...)):
+    """导入确认期间先在后台上传音频（还没有歌曲），确认导入时用返回的 token 认领。"""
+    try:
+        return await asyncio.to_thread(storage.stage_upload, audio.file, audio.filename or "audio", audio.content_type or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/uploads/{token}")
+def discard_upload(token: str):
+    storage.discard_upload(token)
+    return {"ok": True}
 
 
 def _decode_text(raw: bytes) -> str:
