@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import mimetypes
 import re
 import secrets
@@ -131,15 +132,30 @@ async def create_song(
     artist: str = Form(""),
     album: str = Form(""),
     lrc: str = Form(""),
+    lines: str = Form(""),
+    timeline: str = Form(""),
     audio: UploadFile | None = File(None),
     lrcFile: UploadFile | None = File(None),
 ):
-    """新建本地歌曲：可同时带音频与 LRC（文件或文本），两者都可缺省后续补充。"""
+    """新建本地歌曲：可同时带音频与 LRC（文件或文本），两者都可缺省后续补充。
+
+    lines（JSON 数组，可选）：导入确认流程里已解析并补充过 Marumaru 注音 / 中文的行，优先于 lrc。
+    """
     text = lrc
     if lrcFile is not None and lrcFile.filename:
         raw = await lrcFile.read()
         text = _decode_text(raw)
-    lines, meta, timeline = lrcmod.parse_lrc(text) if text.strip() else ([], {}, "none")
+    meta: dict = lrcmod.parse_lrc(text)[1] if text.strip() else {}
+    if lines.strip():
+        try:
+            items = json.loads(lines)
+        except ValueError as e:
+            raise HTTPException(400, "lines 不是合法的 JSON") from e
+        parsed = _normalize_lines(items if isinstance(items, list) else [])
+        timeline = timeline or ("synced" if parsed else "none")
+        lines = parsed
+    else:
+        lines, meta, timeline = lrcmod.parse_lrc(text) if text.strip() else ([], {}, "none")
     if not title:
         title = meta.get("ti", "")
     if not artist:
@@ -492,7 +508,11 @@ def replace_lyrics(song_id: str, payload: dict = Body(...)):
             if old["id"] not in used_ids:
                 ln["id"] = old["id"]
                 used_ids.add(old["id"])
+            # 新歌词带了新的外部注音（Marumaru）且旧行没手动编辑过：不沿用旧分词，让前端按新注音重新分析
+            new_ruby = bool(ln.get("ruby")) and ln.get("ruby") != old.get("ruby") and not old.get("wordsEdited")
             for k in ("words", "wordsEdited", "romaji", "ruby", "focus"):
+                if new_ruby and k == "words":
+                    continue
                 if ln.get(k) in (None, False, "") and old.get(k) not in (None, False, ""):
                     ln[k] = copy.deepcopy(old[k])
             if not ln.get("zh") and old.get("zh"):

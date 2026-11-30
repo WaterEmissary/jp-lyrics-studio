@@ -1,12 +1,13 @@
-// 歌曲生命周期：打开 / 重新加载 / 后台分词分析并回写 / 联网补充（Marumaru 注音、网易云 yrc / PetitLyrics 逐字时间轴、机器翻译）
+// 歌曲生命周期：打开 / 重新加载 / 后台分词分析并回写 / 联网补充（Marumaru 注音（已有歌曲）、网易云 yrc / PetitLyrics 逐字时间轴、机器翻译）
 import { $, toast, bus, setStatus, sleep, normText } from './util.js';
 import { state } from './state.js';
 import { api } from './api.js';
 import { renderSong, renderLineContent } from './render.js';
-import { analyzeText, ensureTokenizer, wordsMatchText, fallbackWords, rubyPlainText, detectSongLang, lineLang } from './analyzer.js';
+import { analyzeText, ensureTokenizer, wordsMatchText, fallbackWords, detectSongLang, lineLang } from './analyzer.js';
 import { loadSongAudio, lyricTime, seekLyric, syncHighlight } from './player.js';
 import { isCoarseTiming } from './timing.js';
 import { hasHangul } from './hangul.js';
+import { buildIndex as buildMarumaruIndex } from './marumaru.js';
 
 let analysisGen = 0;
 
@@ -124,67 +125,42 @@ export async function analyzeSong({ onlyUnedited = false, force = false } = {}) 
   syncHighlight();
 }
 
-// ---------------------------------------------------------------- Marumaru 注音 + 中文
-// Marumaru 已停用站内歌名搜索：后端按歌手列出站内歌曲，歌名匹配的排前面并带 match=true
-export async function marumaruCandidates(song = state.song, { title, artist } = {}) {
-  if (!song) return [];
-  const res = await api.online.marumaruSearch(title ?? (song.title || ''), artist ?? (song.artist || ''));
-  return res.results || [];
-}
-
-/** 把 Marumaru 歌词页的注音与中文套到当前歌曲（按原文匹配；用户手动编辑过的行不动） */
-export async function applyMarumaru(item, { quiet = false } = {}) {
-  const song = state.song;
+// ---------------------------------------------------------------- Marumaru 注音 + 中文（已入库的歌曲）
+// 新导入的歌在「导入确认」里补充（importflow.js）；这里是给已有歌曲补充时用。
+/** 把 Marumaru 歌词页的注音与中文套到歌曲上（按原文匹配；用户手动编辑过的行不改注音），返回补充的行数 */
+export async function applyMarumaruData(song, data, { quiet = false, sourceUrl = '' } = {}) {
   if (!song) return 0;
-  const data = await api.online.marumaruLyric(item.url);
-  if (state.song !== song) return 0;
-  const byText = new Map();
-  for (const raw of data.lines || []) {
-    const text = rubyPlainText(raw.ja || '');
-    const key = normText(text);
-    if (key && !byText.has(key)) byText.set(key, { ruby: raw.ja || '', text, zh: String(raw.zh || '').trim() });
-  }
+  const index = buildMarumaruIndex(data);
   if (!song.lines.length) {
     // 当前没有歌词：直接用 Marumaru 歌词（无时间轴）
-    const lines = [...byText.values()].map((v, i) => ({ time: i * 4, text: v.text, zh: v.zh, ruby: v.ruby }));
-    await api.replaceLyrics(song.id, { lines, timeline: 'synthetic', keepEdits: false, note: 'Marumaru 歌词', source: 'marumaru', sourceId: item.url });
-    bus.emit('song:reload', {});
+    const lines = [...index.values()].map((v, i) => ({ time: i * 4, text: v.text, zh: v.zh, ruby: v.ruby }));
+    await api.replaceLyrics(song.id, { lines, timeline: 'synthetic', keepEdits: false, note: 'Marumaru 歌词', source: 'marumaru', sourceId: sourceUrl });
+    if (state.song === song) bus.emit('song:reload', {});
     return lines.length;
   }
   const patches = [];
   for (const ln of song.lines) {
-    const hit = byText.get(normText(ln.text));
+    const hit = index.get(normText(ln.text));
     if (!hit) continue;
     const p = { id: ln.id };
     if (!ln.wordsEdited && hit.ruby && hit.ruby !== ln.ruby) { p.ruby = hit.ruby; p.words = null; ln.ruby = hit.ruby; ln.words = null; }
     if (!ln.zh && hit.zh) { p.zh = hit.zh; ln.zh = hit.zh; }
-    if (Object.keys(p).length > 1) { patches.push(p); renderLineContent(ln); }
+    if (Object.keys(p).length > 1) { patches.push(p); if (ln._el) renderLineContent(ln); }
   }
   if (patches.length) {
     await api.patchLines(song.id, patches, { record: false });
-    analyzeSong();
+    if (state.song === song) analyzeSong();
   }
-  if (!quiet) toast(patches.length ? `Marumaru：已补充 ${patches.length} 行注音/中文` : 'Marumaru：没有可匹配的行');
+  if (!quiet) toast(patches.length ? `Marumaru：已补充 ${patches.length} 行注音/中文` : 'Marumaru：没有可补充的行（原文对不上或已经补充过）');
   return patches.length;
 }
 
-/** 自动补充：Marumaru 注音 / 中文 + 逐字时间轴 */
-export async function autoEnrich(song = state.song, { marumaru = true, timing = true } = {}) {
+/** 自动补充：逐字时间轴（Marumaru 已移到导入确认流程，这里不再自动套用） */
+export async function autoEnrich(song = state.song, { timing = true } = {}) {
   if (!song?.lines?.length) return;
-  const tasks = [];
-  // Marumaru 是日语注音站，韩语歌不查
-  if (marumaru && detectSongLang(song.lines) !== 'ko') {
-    tasks.push((async () => {
-      if (!song.artist) return;   // 没有歌手无法在 Marumaru 查找
-      const cands = await marumaruCandidates(song);
-      // 只自动套用歌名对得上的结果，避免把同歌手的其它歌套上来
-      if (cands[0]?.match && state.song === song) await applyMarumaru(cands[0], { quiet: true });
-    })().catch(e => console.warn('[marumaru]', e.message)));
-  }
   if (timing && song.timeline === 'synced' && !song.lines.some(l => l.wordTiming?.length)) {
-    tasks.push(fetchWordTiming(song, { quiet: true }).catch(e => console.warn('[wordTiming]', e.message)));
+    await fetchWordTiming(song, { quiet: true }).catch(e => console.warn('[wordTiming]', e.message));
   }
-  await Promise.allSettled(tasks);
 }
 
 // ---------------------------------------------------------------- 逐字时间轴（网易云 yrc / PetitLyrics）

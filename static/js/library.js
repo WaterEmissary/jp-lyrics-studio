@@ -10,6 +10,9 @@ import { openSong, updateSongHeader } from './song.js';
 import { loadSongAudio } from './player.js';
 import { readTextFile } from './editor.js';
 import { cacheIndex, downloads, downloadAudio, cancelDownload, deleteCached, putCached, fmtSize } from './cache.js';
+import { confirmImport } from './importflow.js';
+import { autoPick as autoPickMarumaru, enrichLines } from './marumaru.js';
+import { detectSongLang } from './analyzer.js';
 
 const SOURCE_LABEL = { local: '本地', netease: '网易云', lrclib: 'LRCLIB', marumaru: 'Marumaru' };
 const NARROW = '(max-width: 900px)';
@@ -810,59 +813,134 @@ function songFormData(sg, overrides = {}) {
   const fd = new FormData();
   fd.append('title', overrides.title ?? sg.title ?? '');
   fd.append('artist', overrides.artist ?? sg.artist ?? '');
-  fd.append('lrc', overrides.lrc ?? sg.lyric?.text ?? '');
+  if (overrides.lines) {
+    // 导入确认后的行（已补充 Marumaru 注音 / 中文）
+    fd.append('lines', JSON.stringify(overrides.lines));
+    fd.append('timeline', overrides.timeline || '');
+  } else {
+    fd.append('lrc', overrides.lrc ?? sg.lyric?.text ?? '');
+  }
   return fd;
 }
 
+/** 真正入库一首本地歌曲：上传音频（NCM 先还原）+ 歌词，缓存到本设备，上传 NCM 自带封面 */
+async function createLocalSong(sg, overrides, onProgress) {
+  const fd = songFormData(sg, overrides);
+  let prepared = null;
+  if (sg.audio) {
+    prepared = sg.audio.prepared || await prepareAudio(sg.audio.file);
+    fd.append('audio', prepared.blob, prepared.filename);
+  }
+  const song = await api.createSong(fd, onProgress);
+  if (sg.audio && song.audio) await putCached(song, fd.get('audio'));
+  if (prepared?.cover && !song.cover) {
+    try { await api.uploadCover(song.id, prepared.cover, 'ncm'); } catch (e) { console.warn('[cover]', e); }
+  }
+  return song;
+}
+
+async function afterImport(created, { searchIfEmpty = false } = {}) {
+  await refreshLibrary();
+  const first = created[0];
+  await openSong(first.id);
+  bus.emit('app:mode', 'lyrics');
+  renderLibrary();
+  setStatus('');
+  if (created.length === 1 && !first.lines?.length && searchIfEmpty) {
+    bus.emit('search:open', { q: [first.title, first.artist].filter(Boolean).join(' '), bind: true });
+  }
+}
+
+const lyricLabel = (sg) => [sg.audio?.file.name, sg.lyric?.file.name].filter(Boolean).join(' + ') || '粘贴的歌词';
+
+/**
+ * 导入（标准流程）：
+ *   单首、有歌词 → 关闭导入框，进入「导入确认」（Marumaru 注音 / 中文 → 预览 → 确认），「返回」回到导入框；
+ *   单首、没有歌词 → 直接入库，再自动打开联网搜索（选中结果后同样进入导入确认，绑定到这首歌）；
+ *   多首 → 逐首自动处理：Marumaru 只在歌名匹配且覆盖率 ≥ 60% 时自动补充，不逐首弹确认。
+ */
 async function submitImport() {
   pairFiles();
-  const single = imp.songs.length <= 1;
-  let jobs;
-  if (single) {
-    const sg = imp.songs[0] || { audio: null, lyric: null };
-    const lrc = $('#imp-lrc').value;
-    if (!sg.audio && !lrc.trim()) { toast('请选择音频 / 歌词文件，或粘贴歌词', { error: true }); return; }
-    jobs = [{ sg, fd: songFormData(sg, { title: $('#imp-title').value.trim(), artist: $('#imp-artist').value.trim(), lrc }) }];
-  } else {
-    jobs = imp.songs.map(sg => ({ sg, fd: songFormData(sg) }));
+  if (imp.songs.length > 1) return submitBatch();
+  const sg = imp.songs[0] || { audio: null, lyric: null };
+  const lrc = $('#imp-lrc').value;
+  const title = $('#imp-title').value.trim();
+  const artist = $('#imp-artist').value.trim();
+  if (!sg.audio && !lrc.trim()) { toast('请选择音频 / 歌词文件，或粘贴歌词', { error: true }); return; }
+  $('#imp-submit').disabled = true;
+  try {
+    const parsed = lrc.trim() ? await api.parseLrc(lrc) : { lines: [], timeline: 'none', meta: {} };
+    if (!parsed.lines.length) {
+      // 没有歌词：直接入库
+      $('#imp-progress').hidden = false;
+      setStatus('正在上传…');
+      const song = await createLocalSong(sg, { title, artist, lrc }, (p) => { $('#imp-progress-bar').style.width = `${Math.round(p * 100)}%`; });
+      $('#dlg-import').close();
+      toast(`已导入「${song.title}」`);
+      await afterImport([song], { searchIfEmpty: $('#imp-autosearch').checked });
+      return;
+    }
+    $('#dlg-import').close();
+    const song = await confirmImport({
+      mode: 'new',
+      title: title || parsed.meta?.ti || sg.title || '',
+      artist: artist || parsed.meta?.ar || sg.artist || '',
+      lines: parsed.lines,
+      timeline: parsed.timeline,
+      sourceLabel: `本地：${lyricLabel(sg)}`,
+      onBack: () => $('#dlg-import').showModal(),
+      commit: async (info, progress) => {
+        setStatus('正在上传…');
+        const created = await createLocalSong(sg, { title: info.title, artist: info.artist, lines: info.lines, timeline: parsed.timeline }, progress);
+        toast(`已导入「${created.title}」` + (info.marumaru ? `，Marumaru 补充了 ${info.marumaru.cov.hits} 行注音` : ''));
+        return created;
+      },
+    });
+    if (song) await afterImport([song]);
+  } catch (e) {
+    toast('导入失败：' + e.message, { error: true });
+  } finally {
+    $('#imp-submit').disabled = false;
+    setStatus('');
   }
+}
+
+async function submitBatch() {
+  const jobs = imp.songs;
   $('#imp-submit').disabled = true;
   $('#imp-progress').hidden = false;
   const created = [];
+  let enriched = 0;
   try {
     for (let i = 0; i < jobs.length; i++) {
-      const { sg, fd } = jobs[i];
-      let prepared = null;
-      if (sg.audio) {
-        prepared = sg.audio.prepared || await prepareAudio(sg.audio.file);
-        fd.append('audio', prepared.blob, prepared.filename);
+      const sg = jobs[i];
+      const step = (p) => { $('#imp-progress-bar').style.width = `${Math.round(((i + p) / jobs.length) * 100)}%`; };
+      const text = sg.lyric?.text || '';
+      let overrides = { lrc: text };
+      if (text.trim()) {
+        const parsed = await api.parseLrc(text);
+        if (parsed.lines.length) {
+          let lines = parsed.lines;
+          if (detectSongLang(lines) !== 'ko' && sg.artist) {
+            setStatus(`导入 ${i + 1}/${jobs.length}：Marumaru 比对「${sg.title}」…`);
+            const pick = await autoPickMarumaru(lines, sg.title, sg.artist);
+            if (pick) { lines = enrichLines(lines, pick.index); enriched++; }
+          }
+          overrides = { lines, timeline: parsed.timeline };
+        }
       }
-      setStatus(jobs.length > 1 ? `导入 ${i + 1}/${jobs.length}：${sg.title || ''}` : '正在上传…');
-      const song = await api.createSong(fd, (p) => {
-        $('#imp-progress-bar').style.width = `${Math.round(((i + p) / jobs.length) * 100)}%`;
-      });
-      created.push(song);
-      if (sg.audio && song.audio) await putCached(song, fd.get('audio'));
-      if (prepared?.cover && !song.cover) {
-        try { await api.uploadCover(song.id, prepared.cover, 'ncm'); } catch (e) { console.warn('[cover]', e); }
-      }
+      setStatus(`导入 ${i + 1}/${jobs.length}：${sg.title || ''}`);
+      created.push(await createLocalSong(sg, overrides, step));
     }
     $('#dlg-import').close();
-    await refreshLibrary();
-    const first = created[0];
-    await openSong(first.id);
-    bus.emit('app:mode', 'lyrics');
-    renderLibrary();
-    toast(created.length > 1 ? `已导入 ${created.length} 首` : `已导入「${first.title}」`);
-    setStatus('');
-    if (created.length === 1 && !first.lines?.length && $('#imp-autosearch').checked) {
-      bus.emit('search:open', { q: [first.title, first.artist].filter(Boolean).join(' '), bind: true });
-    }
+    toast(`已导入 ${created.length} 首` + (enriched ? `（${enriched} 首自动补充了 Marumaru 注音，其它可在「更多 → Marumaru 补充注音 / 中文」手动选择）` : ''), { ms: 4000 });
+    await afterImport(created);
   } catch (e) {
     toast('导入失败：' + e.message, { error: true });
     if (created.length) refreshLibrary();
   } finally {
     $('#imp-submit').disabled = false;
+    setStatus('');
   }
 }
 

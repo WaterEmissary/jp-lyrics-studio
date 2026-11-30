@@ -12,7 +12,8 @@ import {
 import { initEditor, setEditing, openLineEditor, openFulltext, openHistory, openDictionary } from './editor.js';
 import { initSong, openSong, updateSongHeader, translateMissing, analyzeSong, fetchWordTiming, clearWordTiming } from './song.js';
 import { initLibrary, refreshLibrary, openImport, openSongInfo, toggleSidebar, toggleDrawer, isDrawerOpen, revealCurrentInList } from './library.js';
-import { initSearch, openSearch, openMarumaru } from './search.js';
+import { initSearch, openSearch } from './search.js';
+import { initImportFlow, enrichCurrentSong } from './importflow.js';
 import { initExport, openExport } from './export.js';
 import { lineStart } from './timing.js';
 import { initVocab, openVocab } from './vocab.js';
@@ -162,7 +163,7 @@ function runCommand(cmd) {
     case 'dictionary': return openDictionary();
     case 'export': return openExport();
     case 'info': return state.song ? openSongInfo() : toast('请先打开一首歌');
-    case 'marumaru': return state.song ? openMarumaru() : toast('请先打开一首歌');
+    case 'marumaru': return enrichCurrentSong();
     case 'translate': return translateMissing();
     case 'tapsync': return startTapSync();
     case 'wordtiming':
@@ -355,6 +356,7 @@ async function boot() {
   initSong();
   initLibrary();
   initSearch();
+  initImportFlow();
   initExport();
   initVocab();
   bus.on('app:mode', setAppMode);

@@ -42,9 +42,10 @@ python run.py --reload        # 开发模式，改后端代码自动重载
 | 封面 | 上传 / 更换音频时自动提取内嵌封面（MP3 ID3 APIC、FLAC PICTURE、M4A covr、OGG METADATA_BLOCK_PICTURE）；NCM 由 Worker 取出内嵌封面一起上传；歌曲信息里可手动上传、「联网查找」（网易云专辑图 → iTunes）或移除；手动设置的封面不会被换音频覆盖；没有封面时显示按歌名生成的色块 |
 | 多设备 / 本设备缓存 | 音频存在服务器上，每台设备**按需下载**到浏览器缓存（IndexedDB，局域网 http 也可用），曲库每首歌显示本设备是否已缓存、可单独或「全部下载」，带进度条；打开未缓存的歌时**不弹提示**，等真正要播放（播放键 / 行内 ▶ / 空格）时才提示「下载到本设备 / 在线播放」，选好后从刚才要播的位置开始（选下载则下载完自动开始播）；可设为每次询问 / 直接在线播放 / 自动下载；服务器上音频更新后本地缓存会提示「有更新」 |
 | 单词本 | 从歌词自动整理单词（跟随你对分词 / 读音的编辑，自动去掉词尾助词）；显示平假名、片假名、罗马音、动词形容词原形、例句（点击跳回歌词）；释义自动机器翻译、可手动修改（手动的不会被覆盖）；收藏、搜索、排序、导出 CSV；当前歌曲 / 全部歌曲 / 收藏三种范围 |
+| **导入流程** | 统一三步：**① 歌词**（本地导入 / 联网搜索下载 / 绑定到当前歌曲）→ **② Marumaru 注音 / 中文**（按歌手在站内查找，把歌名匹配的候选逐个取来算**覆盖率**——歌词里有多少行原文能对上，默认选覆盖率最高的；可换候选、粘贴歌曲页链接或不使用）→ **③ 确认导入**（预览补充后的每一行：注音、中文及其来源，灰色 = Marumaru 里没有这句；可改歌名 / 歌手；「返回」回到上一步）。确认后才真正入库，注音随歌词一起保存，首次分析就用上。多首一起导入时不逐首确认：歌名匹配且覆盖率 ≥ 60% 才自动补充。韩语歌跳过 Marumaru。已有歌曲用「更多 → Marumaru 补充注音 / 中文」打开同一个界面 |
 | 本地导入 | **一次选择 / 拖入多个文件**，按扩展名 → MIME → 文件头 / 文本内容自动识别「歌曲」与「歌词」（识别错可手动改）；多首歌一起导入时按文件名自动配对；NCM 在浏览器 Web Worker 中还原并读取歌名/歌手；歌名优先级：NCM 元数据 > LRC `[ti]/[ar]` > 文件名 `歌手 - 歌名`；无歌词时导入后自动打开联网搜索 |
 | 联网歌词 | 网易云（Worker 代理优先，失败回落官方接口直连，含翻译 / 逐字 yrc）、LRCLIB（同步 / 纯文本）、曲库内搜索；结果可「新建到曲库」或「**绑定到当前歌曲**（保留已上传音频）」；同来源同 ID 去重 |
-| 自动补充 | **逐字时间轴**（网易云 yrc 优先，PetitLyrics 兜底，本地导入的歌也会自动获取一次）；Marumaru 注音（演唱读法）+ 中文（按歌手在站内查找，只自动套用歌名匹配的；手动可选其它候选或粘贴链接）；MyMemory 机器翻译补全中文 |
+| 自动补充 | **逐字时间轴**（网易云 yrc 优先，PetitLyrics 兜底，导入后自动获取一次）；Marumaru 注音（演唱读法）+ 中文在导入确认里补充（见「导入流程」）；MyMemory 机器翻译补全中文 |
 | 播放 | 本地音频 / 计时器（配合外部播放器）两种音源；**全局倍速** 0.5–1.5×（变速保持音高，可关）；歌词偏移 ±0.1s 微调与**一键「对齐」**（A）；每行 ▶ 的行为由播放条上的「**单句 / 连续**」按钮（M）切换：单句 = 只播这一句后停下（再点停止），连续 = 从这句开始正常往下播；**单句循环**（起止按逐字时间或音拍估算，不会切进下一句）；上/下一句；逐字 KTV 进度（无逐字数据时按音拍加权）；当前句自动居中 |
 | 打轴 | 纯文本歌词边听边按 `T` 给每句打时间，完成后时间轴变为「同步」 |
 | 分词显示 | kuromoji 分词后按「文节」组合成单词（`風に`、`触った`、`中で`）；单词样式：边框 / 交替底色 / 下划线 / 无，可「仅长句启用」；布局：分行（原文 / 罗马音 / 中文）或**逐词对照**（每个词竖排：注音-汉字-罗马音）；悬停原文词 ↔ 罗马音词互相高亮 |
@@ -220,12 +221,14 @@ jp-lyrics-studio/
 | `player.js` | 音源、倍速、同步高亮、KTV 逐字进度、单句播放/循环、偏移微调与对齐、打轴 | `player`, `setRate`, `playLine`, `seekLyric`, `calibrateOffset` … |
 | `timing.js` | **时间轴计算**：句子实际起止（逐字 / 音拍估算）、粗粒度逐字数据修复、每拍秒数、单句区间、KTV 加权进度 | `lineStart`, `sungEnd`, `segmentRange`, `karaokeProgress`, `effectiveTiming` |
 | `editor.js` | 单词工具条、行编辑器、全文编辑、修改历史、我的词典；`saveLine()` 是所有用户编辑的唯一出口 | `saveLine`, `openLineEditor`, `mergeWords`, `splitWord` |
-| `song.js` | 打开/重载歌曲、后台分析回写、逐字时间轴获取与匹配（`matchTiming`）、Marumaru/翻译补充 | `openSong`, `analyzeSong`, `fetchWordTiming`, `autoEnrich` |
+| `song.js` | 打开/重载歌曲、后台分析回写、逐字时间轴获取与匹配（`matchTiming`）、给已有歌曲套用 Marumaru（`applyMarumaruData`）/翻译补充 | `openSong`, `analyzeSong`, `fetchWordTiming`, `autoEnrich` |
 | `library.js` | 曲库视图：歌单侧栏 `renderSidebar`、歌曲列表 `renderSongList`（本设备缓存状态 / 下载进度、Pointer Events 拖拽排序 / 拖到歌单）；左侧停靠的快速选歌栏 `renderDrawer` / `toggleDrawer`（localStorage `jls-drawer`）；播放条当前歌曲 `renderNowPlaying`；歌单与歌曲菜单；多文件导入（类型识别 `classify` / 配对 `pairFiles`）、NCM 还原（含封面）、歌曲信息（封面、所属歌单）。`renderLibrary()` 统一重绘以上所有部分 | `refreshLibrary`, `openImport`, `toggleDrawer`, `toggleSidebar` |
 | `cache.js` | 本设备音频缓存（IndexedDB）：带进度下载、版本校验、删除；本设备音频策略（localStorage `jls-audio-mode`） | `downloadAudio`, `getCached`, `cacheIndex` |
 | `vocab.js` | 单词本界面：加载 `/api/vocab`、原形补充、释义编辑与自动翻译、跳回歌词、导出 CSV | `openVocab` |
 | `ime.js` | 罗马音 → 假名「边打边转」输入（无需日语输入法），给读音框 / 原文框使用 | `attachRomajiIME` |
-| `search.js` | 联网搜索对话框、导入或绑定歌词、Marumaru 候选 | `openSearch` |
+| `search.js` | 联网搜索对话框；选中结果后交给导入确认，确认后新建或绑定 | `openSearch` |
+| `importflow.js` | **导入确认**对话框（`#dlg-confirm`）：Marumaru 候选、覆盖率比对与自动选择、预览、确认后调用调用方的 `commit()`；也用于给当前歌曲补充 | `confirmImport`, `enrichCurrentSong` |
+| `marumaru.js` | Marumaru 纯逻辑：候选查找、歌词页缓存、原文索引 `buildIndex`、覆盖率 `coverage`、给未入库的行补注音 / 中文 `enrichLines`、批量导入用的 `autoPick` | – |
 | `minimap.js` | 歌词缩略图：按 `line._el.offsetTop` 等比画横条、视口框拖动、悬停提示；ResizeObserver 监听行高变化后重绘 | `renderMinimap`, `initMinimap` |
 | `export.js` | 导出 TXT / LRC | – |
 
@@ -276,7 +279,7 @@ LRC 只有「每句开始时间」。原实现把「下一句开始」当成本�
 | POST | `/api/songs/{id}/cover/fetch` | 联网查找封面（网易云 → iTunes） |
 | GET | `/api/vocab?song=<id>\|all` | 单词本条目 `{t, k, r, count, forms, songs, examples, meaning, meaningSource, starred, edited}` |
 | PUT | `/api/vocab/notes` | 保存释义 / 备注 / 收藏 `{items:[{surface, meaning?, source?, note?, starred?}]}` |
-| POST | `/api/songs` | multipart：`title, artist, album, lrc, audio(file), lrcFile(file)` 新建本地歌曲 |
+| POST | `/api/songs` | multipart：`title, artist, album, lrc, audio(file), lrcFile(file)`；或 `lines`（JSON，导入确认后已补充注音 / 中文的行）+ `timeline`，优先于 lrc 新建本地歌曲 |
 | POST | `/api/songs/import` | JSON：联网歌词入库 `{source, sourceId, title, artist, lines, timeline}`（同来源去重） |
 | GET/PATCH/DELETE | `/api/songs/{id}` | 读取（同时更新 lastOpenedAt）/ 改元数据（title, artist, album, offset, timeline）/ 删除 |
 | GET/PUT/DELETE | `/api/songs/{id}/audio` | 音频（GET 支持 Range） |

@@ -319,3 +319,21 @@ def test_marumaru_search_by_singer(monkeypatch):
         raise AssertionError("无歌手时应提示")
     except online.SourceError as e:
         assert "歌手" in str(e)
+
+
+def test_create_song_with_enriched_lines_and_rebind_ruby():
+    import json as _json
+    c = TestClient(app)
+    lines = [{"time": 1, "text": "風に触った中で", "ruby": "<ruby>風<rt>かぜ</rt></ruby>に触った中で", "zh": "在风中"},
+             {"time": 5, "text": "君の声", "zh": ""}]
+    song = c.post("/api/songs", data={"title": "t", "artist": "a", "lines": _json.dumps(lines), "timeline": "synced"}).json()
+    assert song["timeline"] == "synced" and len(song["lines"]) == 2
+    assert song["lines"][0]["ruby"].startswith("<ruby>") and song["lines"][0]["zh"] == "在风中"
+    # 已分析过的行（words 已缓存）绑定带新注音的歌词：不沿用旧分词，交给前端按新注音重新分析
+    lid = song["lines"][1]["id"]
+    c.put(f"/api/songs/{song['id']}/lines", json={"lines": [{"id": lid, "words": [{"t": "君の声", "k": "きみのこえ", "r": "kimi no koe"}]}], "record": False})
+    c.post(f"/api/songs/{song['id']}/lyrics", json={"lines": [
+        {"time": 1, "text": "風に触った中で"}, {"time": 5, "text": "君の声", "ruby": "<ruby>君<rt>きみ</rt></ruby>の声"}]}).json()
+    again = c.get(f"/api/songs/{song['id']}").json()["lines"]
+    assert again[1]["id"] == lid and again[1]["ruby"].startswith("<ruby>君") and not again[1].get("words")
+    assert again[0]["ruby"].startswith("<ruby>風")   # 新歌词没带注音的行保留旧注音
