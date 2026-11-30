@@ -4,7 +4,7 @@
   * 网易云：优先走原项目部署的 Cloudflare Worker（JLS_PROXY_BASE，返回已归一化的 JSON，
     含逐字时间轴）；Worker 不可用时回落到网易云公开接口直连解析（lrc / tlyric / romalrc / yrc）。
   * LRCLIB：https://lrclib.net/api/search （分两波检索，与原前端策略一致）
-  * Marumaru：仅经 Worker（站点 HTML 解析逻辑在 Worker 内）
+  * Marumaru：后端直连 marumaru-x.com（按歌手查找 + 解析歌词页），失败时再试 Worker
   * PetitLyrics：逐字时间轴补充
   * MyMemory：日→中机器翻译
 
@@ -257,26 +257,220 @@ async def lrclib_search(q: str) -> list[dict]:
     return out[:20]
 
 
-# ================================================================ Marumaru（经 Worker）
-async def marumaru_search(title: str, artist: str = "") -> list[dict]:
-    queries = [q for q in dict.fromkeys([title.strip(), artist.strip()]) if q]
-    for q in queries:
-        data = await _proxy_json(f"/api/marumaru/search/{quote(q, safe='')}?_t={_stamp()}", 25)
-        items = data.get("results") or []
-        if not items:
+# ================================================================ Marumaru（直连 marumaru-x.com）
+# 2026-11 起 marumaru 的站内歌名搜索（search-all / search-song）已失效：search-all 跳转到 Google 站内搜索，
+# search-song 不论关键词都返回全部 17000+ 首。原项目 Worker（JLS_PROXY_BASE）上也没有部署 /api/marumaru/*（「接口不存在」）。
+# 现在改为后端直连站点、按「歌手」查：
+#   1. search-singer/<歌手>（每页 40 首，/2、/3 翻页）——歌手名需与站内一致；
+#   2. 不一致时从 singer-list（全部歌手，约 900KB，缓存 1 天）里模糊找到站内的写法再查；
+#   3. 在该歌手的歌里按歌名匹配，匹配到的排前面并标 match=True（自动补充只用 match 的结果）。
+# 歌词页（japanese-song/play-xxx）结构未变：li.mr-lyrics-list > p[lang=ja]（ruby 注音）+ p.lyrics-translate-zh。
+MARUMARU_BASE = "https://www.marumaru-x.com"
+MARUMARU_HEADERS = {
+    "User-Agent": UA,
+    "Referer": MARUMARU_BASE + "/",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ja;q=0.9,zh-CN,zh;q=0.8,en;q=0.7",
+}
+_MM_CARD_RE = re.compile(
+    r'<h2[^>]*class="[^"]*card-title[^"]*"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*title="([^"]*)"[^>]*>[\s\S]*?</a>\s*</h2>'
+    r'\s*<h3[^>]*class="[^"]*card-subtitle[^"]*"[^>]*>([\s\S]*?)</h3>')
+_MM_COUNT_RE = re.compile(r"共有\s*([\d,]+)\s*筆")
+_MM_SINGER_RE = re.compile(r'<a[^>]*href="/?japanese-song/search-singer/([^"]+)"[^>]*>([\s\S]*?)</a>')
+_MM_LI_RE = re.compile(r'<li[^>]*class="[^"]*mr-lyrics-list[^"]*"[^>]*>([\s\S]*?)</li>')
+_MM_JA_RE = re.compile(r'<p[^>]*lang="ja"[^>]*>([\s\S]*?)</p>')
+_MM_ZH_RE = re.compile(r'<p[^>]*class="[^"]*lyrics-translate-zh[^"]*"[^>]*>([\s\S]*?)</p>')
+_MM_PLAY_RE = re.compile(r"^(?:https?://(?:www\.)?marumaru-x\.com)?/?(japanese-song/play-[A-Za-z0-9_-]+)/?$", re.I)
+_MM_PAGE_SIZE = 40
+_mm_singers: dict = {"at": 0.0, "list": []}   # [(站内歌手名, 歌曲数)]
+
+
+def _strip_tags(s: str) -> str:
+    return re.sub(r"<[^>]*>", "", s or "")
+
+
+def _unescape(s: str) -> str:
+    import html as _html
+    return _html.unescape(s or "")
+
+
+def _mm_norm(s: str) -> str:
+    """比较用：全半角统一、小写、去掉空白与常见符号"""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"[\s\-_~〜・･.,，。、!！?？'\"“”‘’()（）\[\]【】「」『』/／&＆:：]+", "", s)
+
+
+async def _mm_get(path: str, timeout: float = 20.0) -> httpx.Response:
+    url = path if path.startswith("http") else f"{MARUMARU_BASE}/{path.lstrip('/')}"
+    return await client().get(url, headers=MARUMARU_HEADERS, timeout=timeout, follow_redirects=False)
+
+
+def parse_marumaru_cards(html: str) -> list[dict]:
+    out = []
+    for href, title, artist in _MM_CARD_RE.findall(html or ""):
+        m = re.search(r"japanese-song/play-[\w-]+", href)
+        if not m:
             continue
-        if artist:
-            al = artist.lower()
-            items.sort(key=lambda it: 0 if al in f"{it.get('title', '')} {it.get('artist', '')}".lower() else 1)
-        return items[:10]
+        title = _unescape(title).strip()
+        if title:
+            out.append({"url": f"{MARUMARU_BASE}/{m.group(0)}", "title": title,
+                        "artist": _unescape(_strip_tags(artist)).strip()})
+    return out
+
+
+def parse_marumaru_lyric(html: str) -> dict:
+    h2 = re.search(r"<h2[^>]*>([\s\S]*?)</h2>", html or "")
+    title = _unescape(_strip_tags(re.sub(r"<rt[^>]*>[\s\S]*?</rt>", "", h2.group(1)))).strip() if h2 else ""
+    lines = []
+    for row in _MM_LI_RE.findall(html or ""):
+        ja = _MM_JA_RE.search(row)
+        if not ja:
+            continue
+        zh = _MM_ZH_RE.search(row)
+        lines.append({"ja": ja.group(1).strip(), "zh": _unescape(_strip_tags(zh.group(1))).strip() if zh else ""})
+    return {"source": "marumaru", "url": "", "title": title, "lineCount": len(lines), "lines": lines}
+
+
+async def _mm_singer_songs(name: str, max_pages: int = 6) -> list[dict]:
+    """站内歌手名 → 该歌手的全部歌曲（翻页）"""
+    songs: list[dict] = []
+    total = None
+    for page in range(1, max_pages + 1):
+        path = f"japanese-song/search-singer/{quote(name, safe='')}" + (f"/{page}" if page > 1 else "")
+        r = await _mm_get(path)
+        if r.status_code != 200:
+            break
+        if total is None:
+            m = _MM_COUNT_RE.search(r.text)
+            total = int(m.group(1).replace(",", "")) if m else 0
+        cards = parse_marumaru_cards(r.text)
+        songs.extend(c for c in cards if not any(x["url"] == c["url"] for x in songs))
+        if not cards or not total or page * _MM_PAGE_SIZE >= total:
+            break
+    return songs
+
+
+async def _mm_singer_list() -> list[tuple[str, int]]:
+    if _mm_singers["list"] and time.time() - _mm_singers["at"] < 86400:
+        return _mm_singers["list"]
+    r = await _mm_get("japanese-song/singer-list", timeout=30)
+    r.raise_for_status()
+    out = []
+    from urllib.parse import unquote
+    for href, label in _MM_SINGER_RE.findall(r.text):
+        name = unquote(href.split("?")[0].split("/")[0])
+        m = re.search(r"\((\d+)\)\s*$", _strip_tags(label))
+        out.append((name, int(m.group(1)) if m else 0))
+    if out:
+        _mm_singers.update(at=time.time(), list=out)
+    return out
+
+
+def _split_artists(artist: str) -> list[str]:
+    parts = re.split(r"\s*(?:/|／|,|，|、|&|＆|×|\bx\b|\bfeat\.?|\bft\.?|\bwith\b)\s*", artist or "", flags=re.I)
+    return [p.strip() for p in dict.fromkeys([artist.strip(), *parts]) if p and p.strip()]
+
+
+async def _mm_resolve_singers(artist: str) -> list[str]:
+    """歌曲里的歌手名 → 站内歌手名（可能多个）"""
+    names = _split_artists(artist)
+    if not names:
+        return []
+    try:
+        singers = await _mm_singer_list()
+    except Exception:  # noqa: BLE001
+        return names[:3]
+    found: list[str] = []
+    for n in names:
+        key = _mm_norm(n)
+        if not key:
+            continue
+        exact = [s for s, _ in singers if _mm_norm(s) == key]
+        fuzzy = [s for s, c in sorted(singers, key=lambda x: -x[1])
+                 if len(key) >= 2 and (key in _mm_norm(s) or (len(_mm_norm(s)) >= 3 and _mm_norm(s) in key))]
+        for s in exact + fuzzy[:3]:
+            if s not in found:
+                found.append(s)
+    return found[:5]
+
+
+def _title_score(song_title: str, cand_title: str) -> int:
+    a, b = _mm_norm(song_title), _mm_norm(cand_title)
+    if not a or not b:
+        return 0
+    if a == b:
+        return 3
+    # 去掉括号里的副标题再比（「夜に駆ける (Racing into the Night)」）
+    a2 = _mm_norm(re.sub(r"[（(\[【].*?[)）\]】]", "", song_title))
+    b2 = _mm_norm(re.sub(r"[（(\[【].*?[)）\]】]", "", cand_title))
+    if a2 and a2 == b2:
+        return 3
+    if a in b or b in a or (a2 and b2 and (a2 in b2 or b2 in a2)):
+        return 2
+    return 0
+
+
+async def marumaru_search(title: str, artist: str = "") -> list[dict]:
+    if not artist.strip():
+        raise SourceError("Marumaru 已停用站内歌名搜索，只能按歌手查找：请先在「歌曲信息」里填写歌手，"
+                          "或直接粘贴 Marumaru 歌曲页链接")
+    errors: list[str] = []
+    try:
+        singers = await _mm_resolve_singers(artist)
+        songs: list[dict] = []
+        for name in singers:
+            for s in await _mm_singer_songs(name):
+                if not any(x["url"] == s["url"] for x in songs):
+                    songs.append(s)
+        if songs:
+            for s in songs:
+                s["score"] = _title_score(title, s["title"])
+                s["match"] = s["score"] > 0
+            songs.sort(key=lambda s: -s["score"])
+            return songs[:60]
+        if not singers:
+            errors.append(f"站内没有找到歌手「{artist}」")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"直连：{e}")
+    # 直连不通时再试原项目 Worker（若以后部署了 /api/marumaru/*）
+    try:
+        data = await _proxy_json(f"/api/marumaru/search/{quote(title.strip() or artist.strip(), safe='')}?_t={_stamp()}", 25)
+        items = data.get("results") or []
+        if items:
+            return items[:10]
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"代理：{e}")
+    if errors and not any(e.startswith("站内没有") for e in errors):
+        raise SourceError("；".join(errors))
     return []
 
 
 async def marumaru_lyric(url: str) -> dict:
-    data = await _proxy_json(f"/api/marumaru/lyric?url={quote(url, safe='')}", 25)
-    if not isinstance(data.get("lines"), list) or not data["lines"]:
-        raise SourceError("Marumaru 页面未能解析出歌词")
-    return data
+    m = _MM_PLAY_RE.match((url or "").strip())
+    if not m:
+        raise SourceError("链接必须是 marumaru-x.com 的 japanese-song/play-xxx 歌曲页")
+    path = m.group(1)
+    errors: list[str] = []
+    try:
+        r = await _mm_get(path)
+        if r.status_code == 200:
+            data = parse_marumaru_lyric(r.text)
+            if data["lines"]:
+                data["url"] = f"{MARUMARU_BASE}/{path}"
+                return data
+            errors.append("页面未能解析出歌词")
+        else:
+            errors.append(f"直连 HTTP {r.status_code}")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"直连：{e}")
+    try:
+        data = await _proxy_json(f"/api/marumaru/lyric?url={quote(path, safe='')}", 25)
+        if isinstance(data.get("lines"), list) and data["lines"]:
+            return data
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"代理：{e}")
+    raise SourceError("Marumaru 歌词获取失败：" + "；".join(errors))
 
 
 # ================================================================ PetitLyrics 逐字时间轴

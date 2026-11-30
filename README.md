@@ -25,7 +25,7 @@ python run.py --reload        # 开发模式，改后端代码自动重载
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `JLS_DATA_DIR` | `./data` | 数据目录（`studio.db` 数据库 + `audio/` 音频文件） |
-| `JLS_PROXY_BASE` | `https://jp-lyrics-proxy.nepqaq.workers.dev` | 原项目部署的 Cloudflare Worker（网易云 / Marumaru 代理）。设为空字符串则网易云只走直连 |
+| `JLS_PROXY_BASE` | `https://jp-lyrics-proxy.nepqaq.workers.dev` | 原项目部署的 Cloudflare Worker（网易云代理；目前线上版本没有 Marumaru 接口，Marumaru 由后端直连）。设为空字符串则网易云只走直连 |
 | `HTTPS_PROXY` 等 | – | httpx 会自动使用系统代理访问外部歌词源 |
 
 依赖：Python 3.9+，`fastapi`、`uvicorn`、`python-multipart`、`httpx`；SQLite 使用标准库 `sqlite3`，无需单独安装。前端无需 npm。
@@ -44,7 +44,7 @@ python run.py --reload        # 开发模式，改后端代码自动重载
 | 单词本 | 从歌词自动整理单词（跟随你对分词 / 读音的编辑，自动去掉词尾助词）；显示平假名、片假名、罗马音、动词形容词原形、例句（点击跳回歌词）；释义自动机器翻译、可手动修改（手动的不会被覆盖）；收藏、搜索、排序、导出 CSV；当前歌曲 / 全部歌曲 / 收藏三种范围 |
 | 本地导入 | **一次选择 / 拖入多个文件**，按扩展名 → MIME → 文件头 / 文本内容自动识别「歌曲」与「歌词」（识别错可手动改）；多首歌一起导入时按文件名自动配对；NCM 在浏览器 Web Worker 中还原并读取歌名/歌手；歌名优先级：NCM 元数据 > LRC `[ti]/[ar]` > 文件名 `歌手 - 歌名`；无歌词时导入后自动打开联网搜索 |
 | 联网歌词 | 网易云（Worker 代理优先，失败回落官方接口直连，含翻译 / 逐字 yrc）、LRCLIB（同步 / 纯文本）、曲库内搜索；结果可「新建到曲库」或「**绑定到当前歌曲**（保留已上传音频）」；同来源同 ID 去重 |
-| 自动补充 | **逐字时间轴**（网易云 yrc 优先，PetitLyrics 兜底，本地导入的歌也会自动获取一次）；Marumaru 注音（演唱读法）+ 中文；MyMemory 机器翻译补全中文 |
+| 自动补充 | **逐字时间轴**（网易云 yrc 优先，PetitLyrics 兜底，本地导入的歌也会自动获取一次）；Marumaru 注音（演唱读法）+ 中文（按歌手在站内查找，只自动套用歌名匹配的；手动可选其它候选或粘贴链接）；MyMemory 机器翻译补全中文 |
 | 播放 | 本地音频 / 计时器（配合外部播放器）两种音源；**全局倍速** 0.5–1.5×（变速保持音高，可关）；歌词偏移 ±0.1s 微调与**一键「对齐」**（A）；每行 ▶ 的行为由播放条上的「**单句 / 连续**」按钮（M）切换：单句 = 只播这一句后停下（再点停止），连续 = 从这句开始正常往下播；**单句循环**（起止按逐字时间或音拍估算，不会切进下一句）；上/下一句；逐字 KTV 进度（无逐字数据时按音拍加权）；当前句自动居中 |
 | 打轴 | 纯文本歌词边听边按 `T` 给每句打时间，完成后时间轴变为「同步」 |
 | 分词显示 | kuromoji 分词后按「文节」组合成单词（`風に`、`触った`、`中で`）；单词样式：边框 / 交替底色 / 下划线 / 无，可「仅长句启用」；布局：分行（原文 / 罗马音 / 中文）或**逐词对照**（每个词竖排：注音-汉字-罗马音）；悬停原文词 ↔ 罗马音词互相高亮 |
@@ -288,7 +288,7 @@ LRC 只有「每句开始时间」。原实现把「下一句开始」当成本�
 | POST | `/api/lrc/parse` | 解析 LRC 文本 → 行 |
 | GET | `/api/online/netease/search?q=` · `/netease/lyric?id=` | 网易云 |
 | GET | `/api/online/lrclib/search?q=` | LRCLIB |
-| GET | `/api/online/marumaru/search?title=&artist=` · `/marumaru/lyric?url=` | Marumaru（经 Worker） |
+| GET | `/api/online/marumaru/search?title=&artist=` · `/marumaru/lyric?url=` | Marumaru（后端直连站点：按歌手列出站内歌曲，歌名匹配的排前并带 `match:true`；歌词页解析 ruby + 中文；失败再试 Worker） |
 | GET | `/api/online/petit?title=&artist=` | PetitLyrics 逐字时间轴 |
 | POST | `/api/online/translate` | `{texts:[...]}` → `{results:[...]}` |
 
@@ -312,7 +312,8 @@ LRC 只有「每句开始时间」。原实现把「下一句开始」当成本�
 * 分词依赖 kuromoji/IPADIC，歌词中的特殊读法（当て字）常需手动修正——这正是编辑功能的用途；修正后可加入「我的词典」复用。
 * 自动获取逐字时间轴依赖网易云 / PetitLyrics 能搜到同一版本；搜不到时只能按音拍估算，可用「对齐」与 ±0.1 秒微调，或在行编辑器里逐句改时间。
 * 拆分多字汉字词（如把 `一緒` 拆成 `一|緒`）时读音无法精确分配，会对各部分重新查词典，可在行编辑器中手改。
-* Marumaru 依赖原项目的 Worker（`JLS_PROXY_BASE`）；Worker 不可用时该功能失效，网易云会回落到官方接口直连。
+* Marumaru 站内的歌名搜索已失效（2026-11：`search-all` 跳转到 Google 站内搜索，`search-song` 不论关键词都返回全部歌曲），原项目 Worker 上也没有部署 `/api/marumaru/*`；现在由后端直连 marumaru-x.com，**按歌手**查找（`search-singer/<歌手>`，歌手名对不上时用 `singer-list` 模糊匹配站内写法），所以歌曲需要填了歌手；自动补充只套用歌名匹配的结果。也可以在 Marumaru 对话框里直接粘贴歌曲页链接。解析逻辑在 `online.parse_marumaru_cards` / `parse_marumaru_lyric`，站点改版时改这两处。
+* 网易云优先走原项目 Worker（`JLS_PROXY_BASE`），不可用时回落到官方接口直连。
 * 变速播放依赖浏览器 `playbackRate`；计时器音源的倍速只影响计时速度（外部播放器需自行同步）。
 * 联网查找封面按「歌名 + 歌手」搜索，可能找到同名的其它版本，不对可手动上传。
 * 单用户本地应用，没有登录/鉴权；如需对外网开放请自行加反向代理与认证。

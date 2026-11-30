@@ -463,7 +463,16 @@
 <dialog id="dlg-marumaru" class="dlg" aria-labelledby="mm-h">
   <div class="dlg-head"><h3 id="mm-h">Marumaru 注音 / 中文</h3><button id="mm-close" class="icon-btn" type="button" aria-label="关闭">×</button></div>
   <div class="dlg-body">
-    <p class="muted small">选择一个候选，把它的假名注音与中文翻译套到当前歌曲（按原文匹配，手动编辑过的行不受影响）。</p>
+    <p class="muted small">选择一个候选，把它的假名注音与中文翻译套到当前歌曲（按原文匹配，手动编辑过的行不受影响）。Marumaru 已停用站内歌名搜索，这里按<b>歌手</b>列出站内的歌，歌名对得上的排在最前（标「匹配」）。</p>
+    <form id="mm-form" class="mm-form">
+      <input id="mm-artist" class="input" placeholder="歌手（必填，站内写法，如 YOASOBI）" />
+      <input id="mm-title" class="input" placeholder="歌名（用于排序匹配）" />
+      <button class="btn primary" type="submit">查找</button>
+    </form>
+    <form id="mm-url-form" class="mm-form">
+      <input id="mm-url" class="input" placeholder="或粘贴 Marumaru 歌曲页链接：https://www.marumaru-x.com/japanese-song/play-…" />
+      <button class="btn" type="submit">使用此链接</button>
+    </form>
     <div id="mm-list" class="sr-list"></div>
   </div>
 </dialog>

@@ -258,3 +258,64 @@ def test_hangul_romanization_js():
     root = Path(__file__).resolve().parent.parent
     r = subprocess.run([node, str(root / "tests" / "test_hangul.mjs")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+MM_SINGER_PAGE = """<div>查詢到符合或類似於「Reol」的資料，共有 2 筆</div>
+<div class="card-body" style="padding:0.5rem 1rem;">
+  <h2 lang="ja" class="card-title name line-clamp font-jp1 size-16"><a href="japanese-song/play-72r9mv45oz" target="_blank" title="DEAD CENTER feat. LiSA">DEAD CENTER feat. LiSA</a></h2>
+  <h3 lang="ja" class="card-subtitle singer line-clamp font-jp2 size-12">Reol</h3>
+</div>
+<div class="card-body" style="padding:0.5rem 1rem;">
+  <h2 lang="ja" class="card-title name line-clamp font-jp1 size-16"><a href="japanese-song/play-abc123" target="_blank" title="ギミアブレスタッナウ">ギミアブレスタッナウ</a></h2>
+  <h3 lang="ja" class="card-subtitle singer line-clamp font-jp2 size-12">Reol</h3>
+</div>"""
+
+MM_LYRIC_PAGE = """<h2 lang="ja" class="card-title font-jp1 line-clamp-2 size-20 size-lg-30" style="color:#fff;">星のダイアローグ</h2>
+<ul id="lyrics-list"><li id="lyrics-359935" class="mr-lyrics-list" data-num="1">
+  <div class="lyrics-source-display">
+    <p lang="ja" class="lyrics-source font-jp1 no-line-height notranslate">あの<ruby><rb>星</rb><rt>ほし</rt></ruby>を<ruby><rb>掴</rb><rt>つか</rt></ruby>むのはだあれ?</p>
+  </div>
+  <p lang="zh-Hant" class="lyrics-translate-zh font-zh2 mt-1 translate-zh" style="">抓住那顆星的人是誰?</p>
+  <p lang="en" class="lyrics-translate-en font-en1 mt-1 size-14 translate-en" style="">Who is the one to grasp that star?</p>
+</li></ul>"""
+
+
+def test_marumaru_parsers_and_title_match():
+    from server import online
+    cards = online.parse_marumaru_cards(MM_SINGER_PAGE)
+    assert [c["title"] for c in cards] == ["DEAD CENTER feat. LiSA", "ギミアブレスタッナウ"]
+    assert cards[0]["url"] == "https://www.marumaru-x.com/japanese-song/play-72r9mv45oz" and cards[0]["artist"] == "Reol"
+    data = online.parse_marumaru_lyric(MM_LYRIC_PAGE)
+    assert data["title"] == "星のダイアローグ" and data["lineCount"] == 1
+    assert "<ruby><rb>星</rb><rt>ほし</rt></ruby>" in data["lines"][0]["ja"] and data["lines"][0]["zh"] == "抓住那顆星的人是誰?"
+    assert online._title_score("夜に駆ける (Racing into the Night)", "夜に駆ける") == 3
+    assert online._title_score("ＭＯＮＳＴＥＲ", "MONSTER") == 3
+    assert online._title_score("LOUDER", "夜に駆ける") == 0
+    assert online._split_artists("Reol / 梅とら")[1:] == ["Reol", "梅とら"]
+    assert online._MM_PLAY_RE.match("https://www.marumaru-x.com/japanese-song/play-q9oqlgp6n4").group(1) == "japanese-song/play-q9oqlgp6n4"
+    assert online._MM_PLAY_RE.match("https://evil.example.com/japanese-song/play-x") is None
+
+
+def test_marumaru_search_by_singer(monkeypatch):
+    import asyncio
+    import httpx
+    from server import online
+    singer_list = '<li><a lang="ja" href="/japanese-song/search-singer/Reol" class="font-jp1">Reol (2)</a></li>'
+
+    async def fake_get(path, timeout=20.0):
+        if path.endswith("singer-list"):
+            return httpx.Response(200, text=singer_list, request=httpx.Request("GET", "http://x"))
+        if "search-singer/Reol" in path:
+            return httpx.Response(200, text=MM_SINGER_PAGE, request=httpx.Request("GET", "http://x"))
+        return httpx.Response(404, text="", request=httpx.Request("GET", "http://x"))
+
+    monkeypatch.setattr(online, "_mm_get", fake_get)
+    online._mm_singers.update(at=0.0, list=[])
+    res = asyncio.run(online.marumaru_search("ギミアブレスタッナウ", "Reol / 梅とら"))
+    assert res[0]["title"] == "ギミアブレスタッナウ" and res[0]["match"] is True
+    assert res[1]["match"] is False
+    try:
+        asyncio.run(online.marumaru_search("x", ""))
+        raise AssertionError("无歌手时应提示")
+    except online.SourceError as e:
+        assert "歌手" in str(e)

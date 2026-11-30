@@ -184,20 +184,47 @@ async function loadLrclib(item) {
 export async function openMarumaru() {
   if (!state.song) return;
   const dlg = $('#dlg-marumaru');
-  const list = $('#mm-list');
-  list.replaceChildren(h('div', { class: 'muted pad', text: '正在搜索 Marumaru…' }));
+  $('#mm-artist').value = state.song.artist || '';
+  $('#mm-title').value = state.song.title || '';
+  $('#mm-url').value = '';
   dlg.showModal();
+  if (state.song.artist) searchMarumaru();
+  else {
+    $('#mm-list').replaceChildren(h('div', { class: 'muted pad', text: '这首歌没有填写歌手。Marumaru 只能按歌手查找，请在上面填写歌手，或粘贴歌曲页链接。' }));
+    $('#mm-artist').focus();
+  }
+}
+
+async function useMarumaru(item) {
   try {
-    const cands = await marumaruCandidates();
-    if (!cands.length) { list.replaceChildren(h('div', { class: 'muted pad', text: '没有找到候选。可先在「歌曲信息」中修正歌名/歌手再试。' })); return; }
-    list.replaceChildren(...cands.map(c => resultItem({
-      title: c.title, meta: c.artist || '', badge: 'Marumaru',
-      onClick: async () => {
-        try { await applyMarumaru(c); dlg.close(); } catch (e) { toast('Marumaru 失败：' + e.message, { error: true }); }
-      },
-    })));
+    await applyMarumaru(item);   // 自己会提示补充了多少行（对不上时提示「没有可匹配的行」）
+    $('#dlg-marumaru').close();
   } catch (e) {
-    list.replaceChildren(h('div', { class: 'error pad', text: 'Marumaru 搜索失败：' + e.message }));
+    toast('Marumaru 失败：' + e.message, { error: true });
+  }
+}
+
+async function searchMarumaru() {
+  const list = $('#mm-list');
+  const artist = $('#mm-artist').value.trim();
+  const title = $('#mm-title').value.trim();
+  if (!artist) { list.replaceChildren(h('div', { class: 'error pad', text: '请填写歌手' })); return; }
+  list.replaceChildren(h('div', { class: 'muted pad', text: `正在 Marumaru 查找「${artist}」的歌…` }));
+  try {
+    const cands = await marumaruCandidates(state.song, { title, artist });
+    if (!cands.length) {
+      list.replaceChildren(h('div', { class: 'muted pad', text: `Marumaru 上没有找到歌手「${artist}」。试试站内的写法（如日文名 / 英文名），或直接粘贴歌曲页链接。` }));
+      return;
+    }
+    const matched = cands.filter(c => c.match).length;
+    list.replaceChildren(
+      h('div', { class: 'muted small pad-x', text: matched ? `找到 ${matched} 首歌名匹配的歌（共 ${cands.length} 首）` : `「${artist}」在站内有 ${cands.length} 首歌，但歌名都对不上，请手动选择` }),
+      ...cands.map(c => resultItem({
+        title: c.title, meta: c.artist || '', badge: c.match ? '匹配' : 'Marumaru',
+        onClick: () => useMarumaru(c),
+      })));
+  } catch (e) {
+    list.replaceChildren(h('div', { class: 'error pad', text: 'Marumaru 查找失败：' + e.message }));
   }
 }
 
@@ -206,6 +233,13 @@ export function initSearch() {
   $$('#dlg-search .sr-tab').forEach(t => t.addEventListener('click', () => setTab(t.dataset.src)));
   $('#sr-close').addEventListener('click', () => $('#dlg-search').close());
   $('#mm-close').addEventListener('click', () => $('#dlg-marumaru').close());
+  $('#mm-form').addEventListener('submit', e => { e.preventDefault(); searchMarumaru(); });
+  $('#mm-url-form').addEventListener('submit', e => {
+    e.preventDefault();
+    const url = $('#mm-url').value.trim();
+    if (!/marumaru-x\.com\/japanese-song\/play-[\w-]+/i.test(url)) { toast('请粘贴 marumaru-x.com 的 japanese-song/play-… 歌曲页链接', { error: true }); return; }
+    useMarumaru({ url });
+  });
   bus.on('search:open', opts => openSearch(opts || {}));
   setTab('netease');
 }

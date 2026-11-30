@@ -602,7 +602,7 @@ async def lrclib_search(q: str):
 
 
 @app.get("/api/online/marumaru/search")
-async def mm_search(title: str, artist: str = ""):
+async def mm_search(title: str = "", artist: str = ""):
     return {"results": await online.marumaru_search(title, artist)}
 
 

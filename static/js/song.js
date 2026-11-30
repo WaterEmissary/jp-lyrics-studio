@@ -125,9 +125,10 @@ export async function analyzeSong({ onlyUnedited = false, force = false } = {}) 
 }
 
 // ---------------------------------------------------------------- Marumaru 注音 + 中文
-export async function marumaruCandidates(song = state.song) {
+// Marumaru 已停用站内歌名搜索：后端按歌手列出站内歌曲，歌名匹配的排前面并带 match=true
+export async function marumaruCandidates(song = state.song, { title, artist } = {}) {
   if (!song) return [];
-  const res = await api.online.marumaruSearch(song.title || '', song.artist || '');
+  const res = await api.online.marumaruSearch(title ?? (song.title || ''), artist ?? (song.artist || ''));
   return res.results || [];
 }
 
@@ -174,8 +175,10 @@ export async function autoEnrich(song = state.song, { marumaru = true, timing = 
   // Marumaru 是日语注音站，韩语歌不查
   if (marumaru && detectSongLang(song.lines) !== 'ko') {
     tasks.push((async () => {
+      if (!song.artist) return;   // 没有歌手无法在 Marumaru 查找
       const cands = await marumaruCandidates(song);
-      if (cands.length && state.song === song) await applyMarumaru(cands[0], { quiet: true });
+      // 只自动套用歌名对得上的结果，避免把同歌手的其它歌套上来
+      if (cands[0]?.match && state.song === song) await applyMarumaru(cands[0], { quiet: true });
     })().catch(e => console.warn('[marumaru]', e.message)));
   }
   if (timing && song.timeline === 'synced' && !song.lines.some(l => l.wordTiming?.length)) {
